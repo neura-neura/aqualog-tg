@@ -1,0 +1,8 @@
+# Entorno virtual
+venv/
+
+# Archivos de datos de agua (patrón water_data_*.json)
+water_data_*.json
+
+# Otros
+.env
