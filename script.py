@@ -45,6 +45,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from datetime import datetime, date, timedelta, time as dtime
 from typing import Dict, Any, Optional, List
 
@@ -63,7 +64,29 @@ from telegram.ext import (
     MessageHandler,
     filters,
 )
-from dotenv import load_dotenv
+
+try:
+    from dotenv import load_dotenv
+except ModuleNotFoundError:
+    def load_dotenv(path: Optional[str] = None) -> bool:
+        """Tiny .env fallback for deployments without python-dotenv installed."""
+        env_path = path or os.path.join(os.getcwd(), ".env")
+        if not os.path.exists(env_path):
+            return False
+        try:
+            with open(env_path, "r", encoding="utf-8") as f:
+                for raw_line in f:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, value = line.split("=", 1)
+                    key = key.strip()
+                    value = value.strip().strip('"').strip("'")
+                    if key and key not in os.environ:
+                        os.environ[key] = value
+            return True
+        except Exception:
+            return False
 
 
 ###############################################################################
@@ -82,8 +105,11 @@ DAILY_GOAL_ML: int = 2000
 # Default glass size in millilitres.  Nine glasses of 233 ml ≈ 2 097 ml.
 GLASS_SIZE_ML: int = 233
 
-# Number of glasses corresponding to the daily goal.  If you change
-# ``DAILY_GOAL_ML`` or ``GLASS_SIZE_ML`` you may want to adjust this as well.
+# Fluid ounce conversion.  The bot stores canonical values in millilitres.
+ML_PER_OUNCE: float = 29.5735295625
+
+# Number of default glasses corresponding to the daily goal.  Users can
+# override their glass size, and per-user goal glass counts are derived from it.
 TOTAL_GLASSES: int = 9
 
 # Global registry of scheduled jobs per chat.  This allows us to restore
@@ -200,6 +226,129 @@ load_translations()
 
 
 ###############################################################################
+# Unit and display helpers
+###############################################################################
+
+def ml_to_oz(ml: int) -> float:
+    """Convert millilitres to US fluid ounces."""
+    return ml / ML_PER_OUNCE
+
+
+def format_decimal(value: float, digits: int = 1) -> str:
+    """Format a decimal without unnecessary trailing zeroes."""
+    formatted = f"{value:.{digits}f}"
+    return formatted.rstrip("0").rstrip(".")
+
+
+def format_amount(ml: int, lang: str) -> str:
+    """Return a water amount in both millilitres and ounces."""
+    unit_ml = translate(lang, "unit_ml")
+    unit_oz = translate(lang, "unit_oz")
+    return f"{ml} {unit_ml} / {format_decimal(ml_to_oz(ml))} {unit_oz}"
+
+
+def get_glass_size_ml(data: Dict[str, Any]) -> int:
+    """Return the user's configured glass size, defaulting safely to 233 ml."""
+    try:
+        glass_size = int(data.get("glass_size_ml", GLASS_SIZE_ML))
+    except Exception:
+        glass_size = GLASS_SIZE_ML
+    return glass_size if glass_size > 0 else GLASS_SIZE_ML
+
+
+def get_goal_glasses(data: Dict[str, Any]) -> int:
+    """Return the number of user-sized glasses needed to reach the daily goal."""
+    glass_size = get_glass_size_ml(data)
+    return max(1, (DAILY_GOAL_ML + glass_size - 1) // glass_size)
+
+
+def format_glass_count(total_ml: int, glass_size_ml: int) -> str:
+    """Format the equivalent number of user-sized glasses."""
+    if glass_size_ml <= 0:
+        glass_size_ml = GLASS_SIZE_ML
+    return format_decimal(total_ml / glass_size_ml)
+
+
+def parse_amount(argument: str, data: Optional[Dict[str, Any]] = None, *, allow_bare_glasses: bool = False) -> Optional[int]:
+    """Parse a water amount into millilitres.
+
+    Supported examples: ``250ml``, ``6oz``, ``0.5l``.  Unitless values of
+    10 or more keep the legacy behaviour and are treated as millilitres.
+    Smaller unitless values can be treated as user-sized glasses when
+    ``allow_bare_glasses`` is true.
+    """
+    arg = argument.strip().lower().replace(",", ".")
+    arg = re.sub(r"\s+", "", arg)
+    arg = arg.replace("fl.oz", "floz").replace("fl-oz", "floz")
+    match = re.fullmatch(
+        r"(\d+(?:\.\d+)?)(ml|milliliter|milliliters|millilitre|millilitres|l|liter|liters|litre|litres|oz|ounce|ounces|floz|fluidounce|fluidounces)?",
+        arg,
+    )
+    if not match:
+        return None
+    try:
+        value = float(match.group(1))
+    except Exception:
+        return None
+    if value <= 0:
+        return None
+
+    unit = match.group(2)
+    if unit in ("ml", "milliliter", "milliliters", "millilitre", "millilitres"):
+        return int(round(value))
+    if unit in ("l", "liter", "liters", "litre", "litres"):
+        return int(round(value * 1000))
+    if unit in ("oz", "ounce", "ounces", "floz", "fluidounce", "fluidounces"):
+        return int(round(value * ML_PER_OUNCE))
+
+    if allow_bare_glasses and value < 10 and data is not None:
+        return int(round(value * get_glass_size_ml(data)))
+    if value >= 10:
+        return int(round(value))
+    return None
+
+
+def parse_day_argument(argument: str) -> Optional[date]:
+    """Parse a date argument in ISO or common day/month/year forms."""
+    text = argument.strip()
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def get_help_message(lang: str) -> str:
+    """Build the localized command help text."""
+    help_lines: List[str] = [
+        translate(lang, "help_intro"),
+        translate(lang, "help_start"),
+        translate(lang, "help_help"),
+        translate(lang, "help_enable"),
+        translate(lang, "help_disable"),
+        translate(lang, "help_next"),
+        translate(lang, "help_status"),
+        translate(lang, "help_add"),
+        translate(lang, "help_amount_message"),
+        translate(lang, "help_set_glass"),
+        translate(lang, "help_records"),
+        translate(lang, "help_edit_record"),
+        translate(lang, "help_day"),
+        translate(lang, "help_set_day"),
+        translate(lang, "help_week"),
+        translate(lang, "help_month"),
+        translate(lang, "help_set_hours"),
+        translate(lang, "help_set_timezone"),
+        translate(lang, "help_set_language"),
+        translate(lang, "help_download"),
+        translate(lang, "help_upload"),
+    ]
+    help_lines.append(translate(lang, "help_set_timezone_list"))
+    return "\n".join([line for line in help_lines if line])
+
+
+###############################################################################
 # Helper functions for persistence and date management
 ###############################################################################
 
@@ -266,6 +415,10 @@ def load_chat_data(chat_id: int) -> Dict[str, Any]:
         data["reminders_active"] = True
         modified = True
         logging.info(f"[load_chat_data] Added missing key 'reminders_active' (default True) for chat {chat_id}")
+    if "glass_size_ml" not in data:
+        data["glass_size_ml"] = GLASS_SIZE_ML
+        modified = True
+        logging.info(f"[load_chat_data] Added missing key 'glass_size_ml' (default {GLASS_SIZE_ML}) for chat {chat_id}")
     # Persist the file if new keys were added
     if modified:
         try:
@@ -327,10 +480,12 @@ def get_day_entry(data: Dict[str, Any], tz: ZoneInfo) -> Dict[str, Any]:
     today_str = datetime.now(tz).date().isoformat()
     dates = data.setdefault("dates", {})
     entry = dates.setdefault(today_str, {"total_ml": 0, "records": []})
+    entry.setdefault("total_ml", 0)
+    entry.setdefault("records", [])
     return entry
 
 
-def compute_daily_reminder_times(tz: ZoneInfo, start_hour: int, end_hour: int) -> List[dtime]:
+def compute_daily_reminder_times(tz: ZoneInfo, start_hour: int, end_hour: int, total_reminders: int = TOTAL_GLASSES) -> List[dtime]:
     """Compute a list of times during the day when reminders should fire.
 
     Reminders are distributed evenly between ``start_hour`` and
@@ -340,7 +495,7 @@ def compute_daily_reminder_times(tz: ZoneInfo, start_hour: int, end_hour: int) -
     schedule jobs correctly even if the bot’s default timezone differs.
 
     For example, with ``start_hour=8``, ``end_hour=20`` and
-    ``TOTAL_GLASSES=9``, reminders will occur around 08:00, 09:20, 10:40,
+    ``total_reminders=9``, reminders will occur around 08:00, 09:20, 10:40,
     12:00, 13:20, 14:40, 16:00, 17:20 and 18:40.
     """
     # Determine the length of the reminder window in hours.  Allow the end to
@@ -351,13 +506,13 @@ def compute_daily_reminder_times(tz: ZoneInfo, start_hour: int, end_hour: int) -
         range_hours = 24
     total_seconds = range_hours * 3600
     # If there is only one reminder, schedule it at the start hour.
-    if TOTAL_GLASSES <= 1:
+    if total_reminders <= 1:
         return [dtime(hour=start_hour % 24, minute=0, second=0, tzinfo=tz)]
     # Spread reminders evenly across the interval.  Convert to float to
     # preserve fractional seconds during division.
-    interval = total_seconds / float(TOTAL_GLASSES)
+    interval = total_seconds / float(total_reminders)
     times: List[dtime] = []
-    for i in range(TOTAL_GLASSES):
+    for i in range(total_reminders):
         # Compute total seconds past midnight for the i‑th reminder relative
         # to the start hour, then wrap around 24h.
         sec = start_hour * 3600 + int(round(i * interval))
@@ -430,7 +585,7 @@ def schedule_reminders(context: ContextTypes.DEFAULT_TYPE, chat_id: int) -> Opti
     start_hour = data.get("wake_start", WAKE_START_HOUR)
     end_hour = data.get("wake_end", WAKE_END_HOUR)
     # Compute the daily reminder times in the user's timezone and custom range
-    times = compute_daily_reminder_times(tz, start_hour, end_hour)
+    times = compute_daily_reminder_times(tz, start_hour, end_hour, get_goal_glasses(data))
     # Schedule jobs at each time using run_daily.  Pass the chat_id so
     # ``send_reminder`` knows which chat to address.  Use a distinct name
     # per job so they can be retrieved later if necessary.
@@ -529,14 +684,18 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         context.chat_data["reminders_active"] = False
     # Determine the user's language and compose the greeting using translations
     lang = get_chat_language(data)
+    glass_size_ml = get_glass_size_ml(data)
+    goal_glasses = get_goal_glasses(data)
     # Compose greeting with translation placeholders.  Also pass unit names so
     # translations can include localised units.
     greeting = translate(
         lang,
         "greeting",
         daily_goal=f"{DAILY_GOAL_ML/1000:.1f}",
-        total_glasses=TOTAL_GLASSES,
-        glass_size=GLASS_SIZE_ML,
+        daily_goal_amount=format_amount(DAILY_GOAL_ML, lang),
+        total_glasses=goal_glasses,
+        glass_size=glass_size_ml,
+        glass_amount=format_amount(glass_size_ml, lang),
         unit_ml=translate(lang, "unit_ml"),
         unit_glass_plural=translate(lang, "unit_glass_plural"),
         unit_glass_singular=translate(lang, "unit_glass_singular"),
@@ -545,28 +704,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
     await update.effective_chat.send_message(greeting, parse_mode="Markdown")
     # After greeting, provide a help overview of available commands in the user's language
-    help_lines: List[str] = [
-        translate(lang, "help_intro"),
-        translate(lang, "help_start"),
-        translate(lang, "help_enable"),
-        translate(lang, "help_disable"),
-        translate(lang, "help_next"),
-        translate(lang, "help_status"),
-        translate(lang, "help_add"),
-        translate(lang, "help_week"),
-        translate(lang, "help_month"),
-        translate(lang, "help_set_hours"),
-        translate(lang, "help_set_timezone"),
-        translate(lang, "help_set_language"),
-        translate(lang, "help_download"),
-        translate(lang, "help_upload"),
-        translate(lang, "help_numeric"),
-    ]
-    # Include timezone list information in help
-    help_lines.append(translate(lang, "help_set_timezone_list"))
-    # Filter out empty strings (in case some languages leave optional lines blank)
-    help_message = "\n".join([line for line in help_lines if line])
-    await update.effective_chat.send_message(help_message)
+    await update.effective_chat.send_message(get_help_message(lang))
 
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -582,19 +720,21 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     tz = get_chat_timezone(data)
     day_entry = get_day_entry(data, tz)
     total_ml = day_entry.get("total_ml", 0)
-    glasses = total_ml // GLASS_SIZE_ML
+    glass_size_ml = get_glass_size_ml(data)
+    glasses = format_glass_count(total_ml, glass_size_ml)
+    total_glasses = get_goal_glasses(data)
     # Determine the user's language and units
     lang = get_chat_language(data)
-    unit_ml = translate(lang, "unit_ml")
     unit_glass_plural = translate(lang, "unit_glass_plural")
     # Build the base status line
     message = translate(
         lang,
         "status",
         total_ml=total_ml,
-        unit_ml=unit_ml,
+        total_amount=format_amount(total_ml, lang),
+        unit_ml=translate(lang, "unit_ml"),
         glasses=glasses,
-        total_glasses=TOTAL_GLASSES,
+        total_glasses=total_glasses,
         unit_glass_plural=unit_glass_plural,
     )
     # Append goal status
@@ -603,45 +743,22 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             lang,
             "status_goal_reached",
             goal_litres=f"{DAILY_GOAL_ML/1000:.1f}",
+            goal_amount=format_amount(DAILY_GOAL_ML, lang),
             unit_litre=translate(lang, "unit_litre"),
         )
     else:
         remaining_ml = DAILY_GOAL_ML - total_ml
-        remaining_glasses = (remaining_ml + GLASS_SIZE_ML - 1) // GLASS_SIZE_ML
+        remaining_glasses = (remaining_ml + glass_size_ml - 1) // glass_size_ml
         message += "\n" + translate(
             lang,
             "status_keep_going",
             remaining_ml=remaining_ml,
-            unit_ml=unit_ml,
+            remaining_amount=format_amount(remaining_ml, lang),
+            unit_ml=translate(lang, "unit_ml"),
             remaining_glasses=remaining_glasses,
             unit_glass_plural=unit_glass_plural,
         )
     await update.effective_chat.send_message(message)
-
-
-def parse_amount(argument: str) -> Optional[int]:
-    """Parse a user‑supplied amount of water.
-
-    Accepts values with optional units.  Examples: ``250ml``, ``0.5l``, ``300``.
-    If no unit is provided and the number is ≥ 10, it is interpreted as
-    millilitres.  If it is less than 10 we treat it as litres.  Returns
-    ``None`` if parsing fails.
-    """
-    arg = argument.strip().lower()
-    try:
-        if arg.endswith("ml"):
-            return int(float(arg[:-2]))
-        if arg.endswith("l"):
-            litres = float(arg[:-1])
-            return int(litres * 1000)
-        # Unitless: decide whether it's ml or litres
-        value = float(arg)
-        if value < 10:
-            # treat as litres when less than 10
-            return int(value * 1000)
-        return int(value)
-    except Exception:
-        return None
 
 
 async def add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -652,24 +769,21 @@ async def add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     or litres (e.g. ``250ml`` or ``0.5l``).
     """
     chat_id = update.effective_chat.id
+    data = load_chat_data(chat_id)
+    tz = get_chat_timezone(data)
+    lang = get_chat_language(data)
+    glass_size_ml = get_glass_size_ml(data)
     # Determine how much water to add
     if context.args:
-        ml = parse_amount(context.args[0])
+        ml = parse_amount(context.args[0], data, allow_bare_glasses=True)
         if ml is None:
             # Invalid input – inform the user using their language
-            data = load_chat_data(chat_id)
-            lang = get_chat_language(data)
             await update.effective_chat.send_message(
                 translate(lang, "error_invalid_amount")
             )
             return
     else:
-        ml = GLASS_SIZE_ML
-    # Load per‑chat data and determine timezone
-    data = load_chat_data(chat_id)
-    tz = get_chat_timezone(data)
-    lang = get_chat_language(data)
-    unit_ml = translate(lang, "unit_ml")
+        ml = glass_size_ml
     unit_glass_plural = translate(lang, "unit_glass_plural")
     unit_litre = translate(lang, "unit_litre")
     # Update totals
@@ -681,14 +795,16 @@ async def add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     })
     save_chat_data(chat_id, data)
     total_ml = day_entry["total_ml"]
-    glasses = total_ml // GLASS_SIZE_ML
+    glasses = format_glass_count(total_ml, glass_size_ml)
+    total_glasses = get_goal_glasses(data)
     message_lines: List[str] = []
     message_lines.append(
         translate(
             lang,
             "add_added",
             ml=ml,
-            unit_ml=unit_ml,
+            amount=format_amount(ml, lang),
+            unit_ml=translate(lang, "unit_ml"),
         )
     )
     message_lines.append(
@@ -696,9 +812,10 @@ async def add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             lang,
             "add_total",
             total_ml=total_ml,
-            unit_ml=unit_ml,
+            total_amount=format_amount(total_ml, lang),
+            unit_ml=translate(lang, "unit_ml"),
             glasses=glasses,
-            total_glasses=TOTAL_GLASSES,
+            total_glasses=total_glasses,
             unit_glass_plural=unit_glass_plural,
         )
     )
@@ -709,6 +826,7 @@ async def add(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 lang,
                 "status_goal_reached",
                 goal_litres=f"{DAILY_GOAL_ML/1000:.1f}",
+                goal_amount=format_amount(DAILY_GOAL_ML, lang),
                 unit_litre=unit_litre,
             )
         )
@@ -735,7 +853,7 @@ async def week(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         total_ml = entry.get("total_ml", 0)
         goal_met = total_ml >= DAILY_GOAL_ML
         lines.append(
-            f"{day.strftime('%a %d %b')}: {total_ml} ml {'✅' if goal_met else ''}"
+            f"{day.strftime('%a %d %b')}: {format_amount(total_ml, lang)} {'✅' if goal_met else ''}"
         )
     await update.effective_chat.send_message("\n".join(lines))
 
@@ -760,7 +878,7 @@ async def month(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         total_ml = entry.get("total_ml", 0)
         goal_met = total_ml >= DAILY_GOAL_ML
         lines.append(
-            f"{day.strftime('%d %b')}: {total_ml} ml {'✅' if goal_met else ''}"
+            f"{day.strftime('%d %b')}: {format_amount(total_ml, lang)} {'✅' if goal_met else ''}"
         )
     await update.effective_chat.send_message("\n".join(lines))
 
@@ -894,7 +1012,9 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE) -> None:
         # out the return statement below to continue reminding even after
         # completion.
         return
-    glasses_done = total_ml // GLASS_SIZE_ML
+    glass_size_ml = get_glass_size_ml(data)
+    glasses_done = format_glass_count(total_ml, glass_size_ml)
+    total_glasses = get_goal_glasses(data)
     # Before composing a new reminder, check if a previous reminder message exists
     # in the persistent data.  If so, and the user hasn't interacted with it
     # (i.e. it hasn't been cleared), delete the old message to avoid having
@@ -914,13 +1034,15 @@ async def send_reminder(context: ContextTypes.DEFAULT_TYPE) -> None:
     text = translate(
         lang,
         "reminder_text",
-        glass_size=GLASS_SIZE_ML,
+        glass_size=glass_size_ml,
+        glass_amount=format_amount(glass_size_ml, lang),
         unit_ml=unit_ml,
         unit_glass_singular=unit_glass_singular,
         glasses_done=glasses_done,
-        total_glasses=TOTAL_GLASSES,
+        total_glasses=total_glasses,
         unit_glass_plural=unit_glass_plural,
         total_ml=total_ml,
+        total_amount=format_amount(total_ml, lang),
     )
     # Use translated button labels for yes/no
     keyboard = [
@@ -963,15 +1085,17 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         # Record a glass using the user's timezone
         data = load_chat_data(chat_id)
         tz = get_chat_timezone(data)
+        glass_size_ml = get_glass_size_ml(data)
         day_entry = get_day_entry(data, tz)
-        day_entry["total_ml"] += GLASS_SIZE_ML
+        day_entry["total_ml"] += glass_size_ml
         day_entry["records"].append({
             "timestamp": datetime.now(tz).isoformat(),
-            "ml": GLASS_SIZE_ML,
+            "ml": glass_size_ml,
         })
         save_chat_data(chat_id, data)
         total_ml = day_entry["total_ml"]
-        glasses = total_ml // GLASS_SIZE_ML
+        glasses = format_glass_count(total_ml, glass_size_ml)
+        total_glasses = get_goal_glasses(data)
         lang = get_chat_language(data)
         unit_ml = translate(lang, "unit_ml")
         unit_glass_singular = translate(lang, "unit_glass_singular")
@@ -984,7 +1108,8 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 lang,
                 "button_yes_response",
                 unit_glass_singular=unit_glass_singular,
-                glass_size=GLASS_SIZE_ML,
+                glass_size=glass_size_ml,
+                glass_amount=format_amount(glass_size_ml, lang),
                 unit_ml=unit_ml,
             )
         )
@@ -993,9 +1118,10 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 lang,
                 "button_yes_total",
                 total_ml=total_ml,
+                total_amount=format_amount(total_ml, lang),
                 unit_ml=unit_ml,
                 glasses=glasses,
-                total_glasses=TOTAL_GLASSES,
+                total_glasses=total_glasses,
                 unit_glass_plural=unit_glass_plural,
             )
         )
@@ -1005,6 +1131,7 @@ async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     lang,
                     "status_goal_reached",
                     goal_litres=f"{DAILY_GOAL_ML/1000:.1f}",
+                    goal_amount=format_amount(DAILY_GOAL_ML, lang),
                     unit_litre=unit_litre,
                 )
             )
@@ -1216,6 +1343,196 @@ async def set_hours(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def set_glass(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Set the user's default glass size."""
+    chat_id = update.effective_chat.id
+    data = load_chat_data(chat_id)
+    lang = get_chat_language(data)
+    if not context.args:
+        await update.effective_chat.send_message(
+            translate(
+                lang,
+                "set_glass_current",
+                glass_amount=format_amount(get_glass_size_ml(data), lang),
+            )
+        )
+        return
+
+    ml = parse_amount(context.args[0], data)
+    if ml is None:
+        await update.effective_chat.send_message(translate(lang, "set_glass_invalid"))
+        return
+
+    data["glass_size_ml"] = ml
+    save_chat_data(chat_id, data)
+    context.chat_data["glass_size_ml"] = ml
+    if data.get("reminders_active", True):
+        cancel_reminders(context, chat_id)
+        schedule_reminders(context, chat_id)
+    await update.effective_chat.send_message(
+        translate(
+            lang,
+            "set_glass_updated",
+            glass_amount=format_amount(ml, lang),
+            total_glasses=get_goal_glasses(data),
+            unit_glass_plural=translate(lang, "unit_glass_plural"),
+        )
+    )
+
+
+async def records(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """List today's individual water records with editable indexes."""
+    chat_id = update.effective_chat.id
+    data = load_chat_data(chat_id)
+    tz = get_chat_timezone(data)
+    lang = get_chat_language(data)
+    day_entry = get_day_entry(data, tz)
+    record_list = day_entry.setdefault("records", [])
+    total_ml = int(day_entry.get("total_ml", 0))
+    if not record_list:
+        message = translate(lang, "records_empty")
+        if total_ml:
+            message += "\n" + translate(
+                lang,
+                "records_total",
+                total_amount=format_amount(total_ml, lang),
+            )
+        await update.effective_chat.send_message(message)
+        return
+
+    lines: List[str] = [translate(lang, "records_header")]
+    for index, record in enumerate(record_list, start=1):
+        try:
+            record_time = datetime.fromisoformat(record.get("timestamp", "")).astimezone(tz).strftime("%H:%M")
+        except Exception:
+            record_time = "??:??"
+        amount_ml = int(record.get("ml", 0))
+        lines.append(f"{index}. {record_time} - {format_amount(amount_ml, lang)}")
+    lines.append(translate(lang, "records_total", total_amount=format_amount(total_ml, lang)))
+    await update.effective_chat.send_message("\n".join(lines))
+
+
+async def edit_record(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Edit one of today's individual records by index."""
+    chat_id = update.effective_chat.id
+    data = load_chat_data(chat_id)
+    tz = get_chat_timezone(data)
+    lang = get_chat_language(data)
+    if len(context.args) < 2:
+        await update.effective_chat.send_message(translate(lang, "edit_record_prompt"))
+        return
+    try:
+        index = int(context.args[0])
+    except ValueError:
+        await update.effective_chat.send_message(translate(lang, "edit_record_prompt"))
+        return
+    new_ml = parse_amount(context.args[1], data)
+    if new_ml is None:
+        await update.effective_chat.send_message(translate(lang, "error_invalid_amount"))
+        return
+
+    day_entry = get_day_entry(data, tz)
+    record_list = day_entry.setdefault("records", [])
+    if index < 1 or index > len(record_list):
+        await update.effective_chat.send_message(translate(lang, "edit_record_invalid_index"))
+        return
+
+    record = record_list[index - 1]
+    old_ml = int(record.get("ml", 0))
+    record["ml"] = new_ml
+    record["edited_at"] = datetime.now(tz).isoformat()
+    day_entry["total_ml"] = max(0, int(day_entry.get("total_ml", 0)) - old_ml + new_ml)
+    save_chat_data(chat_id, data)
+    await update.effective_chat.send_message(
+        translate(
+            lang,
+            "edit_record_updated",
+            index=index,
+            old_amount=format_amount(old_ml, lang),
+            new_amount=format_amount(new_ml, lang),
+            total_amount=format_amount(day_entry["total_ml"], lang),
+        )
+    )
+
+
+async def day_total(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Show water intake for a specific date."""
+    chat_id = update.effective_chat.id
+    data = load_chat_data(chat_id)
+    lang = get_chat_language(data)
+    if not context.args:
+        await update.effective_chat.send_message(translate(lang, "day_prompt"))
+        return
+    requested_day = parse_day_argument(context.args[0])
+    if requested_day is None:
+        await update.effective_chat.send_message(translate(lang, "invalid_date"))
+        return
+    day_key = requested_day.isoformat()
+    entry = data.get("dates", {}).get(day_key, {"total_ml": 0})
+    total_ml = int(entry.get("total_ml", 0))
+    await update.effective_chat.send_message(
+        translate(
+            lang,
+            "day_total",
+            date=day_key,
+            total_amount=format_amount(total_ml, lang),
+        )
+    )
+
+
+async def set_day_total(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Set the total water intake for a past date."""
+    chat_id = update.effective_chat.id
+    data = load_chat_data(chat_id)
+    tz = get_chat_timezone(data)
+    lang = get_chat_language(data)
+    if len(context.args) < 2:
+        await update.effective_chat.send_message(translate(lang, "set_day_prompt"))
+        return
+    requested_day = parse_day_argument(context.args[0])
+    if requested_day is None:
+        await update.effective_chat.send_message(translate(lang, "invalid_date"))
+        return
+    today = datetime.now(tz).date()
+    if requested_day == today:
+        await update.effective_chat.send_message(translate(lang, "set_day_today_not_allowed"))
+        return
+    new_ml = parse_amount(context.args[1], data)
+    if new_ml is None:
+        await update.effective_chat.send_message(translate(lang, "error_invalid_amount"))
+        return
+
+    day_key = requested_day.isoformat()
+    dates = data.setdefault("dates", {})
+    entry = dates.setdefault(day_key, {"total_ml": 0, "records": []})
+    entry.setdefault("records", [])
+    old_ml = int(entry.get("total_ml", 0))
+    entry["total_ml"] = new_ml
+    entry["manual_total_edit"] = {
+        "timestamp": datetime.now(tz).isoformat(),
+        "old_ml": old_ml,
+        "new_ml": new_ml,
+    }
+    save_chat_data(chat_id, data)
+    await update.effective_chat.send_message(
+        translate(
+            lang,
+            "set_day_updated",
+            date=day_key,
+            old_amount=format_amount(old_ml, lang),
+            new_amount=format_amount(new_ml, lang),
+        )
+    )
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/help command handler."""
+    chat_id = update.effective_chat.id
+    data = load_chat_data(chat_id)
+    lang = get_chat_language(data)
+    await update.effective_chat.send_message(get_help_message(lang))
+
+
 async def info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """/info command handler.
 
@@ -1227,14 +1544,18 @@ async def info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     data = load_chat_data(chat_id)
     lang = get_chat_language(data)
+    glass_size_ml = get_glass_size_ml(data)
+    goal_glasses = get_goal_glasses(data)
     # Compose the greeting as in /start.  Use current configuration to
     # substitute units and values.  No scheduling or state changes occur.
     greeting = translate(
         lang,
         "greeting",
         daily_goal=f"{DAILY_GOAL_ML/1000:.1f}",
-        total_glasses=TOTAL_GLASSES,
-        glass_size=GLASS_SIZE_ML,
+        daily_goal_amount=format_amount(DAILY_GOAL_ML, lang),
+        total_glasses=goal_glasses,
+        glass_size=glass_size_ml,
+        glass_amount=format_amount(glass_size_ml, lang),
         unit_ml=translate(lang, "unit_ml"),
         unit_glass_plural=translate(lang, "unit_glass_plural"),
         unit_glass_singular=translate(lang, "unit_glass_singular"),
@@ -1243,26 +1564,7 @@ async def info(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
     await update.effective_chat.send_message(greeting, parse_mode="Markdown")
     # Build help lines similarly to /start
-    help_lines: List[str] = [
-        translate(lang, "help_intro"),
-        translate(lang, "help_start"),
-        translate(lang, "help_enable"),
-        translate(lang, "help_disable"),
-        translate(lang, "help_next"),
-        translate(lang, "help_status"),
-        translate(lang, "help_add"),
-        translate(lang, "help_week"),
-        translate(lang, "help_month"),
-        translate(lang, "help_set_hours"),
-        translate(lang, "help_set_timezone"),
-        translate(lang, "help_set_language"),
-        translate(lang, "help_download"),
-        translate(lang, "help_upload"),
-        translate(lang, "help_numeric"),
-    ]
-    help_lines.append(translate(lang, "help_set_timezone_list"))
-    help_message = "\n".join([line for line in help_lines if line])
-    await update.effective_chat.send_message(help_message)
+    await update.effective_chat.send_message(get_help_message(lang))
 
 
 async def download_data(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1368,26 +1670,33 @@ async def handle_file_upload(update: Update, context: ContextTypes.DEFAULT_TYPE)
         context.chat_data["awaiting_upload"] = False
 
 
-async def handle_numeric_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle plain numeric messages by treating them as glasses of water consumed.
-
-    If the user sends a message consisting solely of digits (e.g. "1", "2", "3"),
-    the bot interprets it as the number of glasses consumed.  The total
-    millilitres added is the number times ``GLASS_SIZE_ML``.  The updated total
-    and progress are reported back to the user.
-    """
-    # This handler is only meant to respond to plain digit messages
+async def handle_water_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle free-form water entries such as "1", "320ml" or "6oz"."""
     text = update.message.text.strip() if update.message and update.message.text else ""
-    if not text.isdigit():
-        return
-    count = int(text)
-    if count <= 0:
+    if not text:
         return
     chat_id = update.effective_chat.id
     data = load_chat_data(chat_id)
     tz = get_chat_timezone(data)
+    lang = get_chat_language(data)
+    glass_size_ml = get_glass_size_ml(data)
+
+    count: Optional[float] = None
+    normalized = text.replace(",", ".").strip()
+    if re.fullmatch(r"\d+(?:\.\d+)?", normalized):
+        try:
+            count = float(normalized)
+        except ValueError:
+            return
+        if count <= 0:
+            return
+        ml = int(round(count * glass_size_ml))
+    else:
+        ml = parse_amount(text, data)
+        if ml is None:
+            return
+
     day_entry = get_day_entry(data, tz)
-    ml = count * GLASS_SIZE_ML
     day_entry["total_ml"] += ml
     day_entry["records"].append({
         "timestamp": datetime.now(tz).isoformat(),
@@ -1395,34 +1704,43 @@ async def handle_numeric_message(update: Update, context: ContextTypes.DEFAULT_T
     })
     save_chat_data(chat_id, data)
     total_ml = day_entry["total_ml"]
-    glasses = total_ml // GLASS_SIZE_ML
-    # Determine language and units
-    lang = get_chat_language(data)
-    unit_ml = translate(lang, "unit_ml")
+    glasses = format_glass_count(total_ml, glass_size_ml)
+    total_glasses = get_goal_glasses(data)
     unit_glass_singular = translate(lang, "unit_glass_singular")
     unit_glass_plural = translate(lang, "unit_glass_plural")
     unit_litre = translate(lang, "unit_litre")
-    # Determine correct glass word for count
-    unit_glass = unit_glass_singular if count == 1 else unit_glass_plural
     message_lines: List[str] = []
-    message_lines.append(
-        translate(
-            lang,
-            "numeric_added",
-            ml=ml,
-            unit_ml=unit_ml,
-            count=count,
-            unit_glass=unit_glass,
+    if count is not None:
+        unit_glass = unit_glass_singular if count == 1 else unit_glass_plural
+        message_lines.append(
+            translate(
+                lang,
+                "numeric_added",
+                amount=format_amount(ml, lang),
+                count=format_decimal(count),
+                unit_glass=unit_glass,
+                glass_amount=format_amount(glass_size_ml, lang),
+            )
         )
-    )
+    else:
+        message_lines.append(
+            translate(
+                lang,
+                "add_added",
+                amount=format_amount(ml, lang),
+                ml=ml,
+                unit_ml=translate(lang, "unit_ml"),
+            )
+        )
     message_lines.append(
         translate(
             lang,
             "numeric_total",
+            total_amount=format_amount(total_ml, lang),
             total_ml=total_ml,
-            unit_ml=unit_ml,
+            unit_ml=translate(lang, "unit_ml"),
             glasses=glasses,
-            total_glasses=TOTAL_GLASSES,
+            total_glasses=total_glasses,
             unit_glass_plural=unit_glass_plural,
         )
     )
@@ -1432,6 +1750,7 @@ async def handle_numeric_message(update: Update, context: ContextTypes.DEFAULT_T
                 lang,
                 "status_goal_reached",
                 goal_litres=f"{DAILY_GOAL_ML/1000:.1f}",
+                goal_amount=format_amount(DAILY_GOAL_ML, lang),
                 unit_litre=unit_litre,
             )
         )
@@ -1456,11 +1775,17 @@ def main() -> None:
     async def post_init(application: Application) -> None:
         commands = [
             ("start", "Start or reset the bot and enable reminders"),
+            ("help", "Show commands and examples"),
             ("enable", "Enable reminders"),
             ("disable", "Disable reminders"),
             ("next", "Show time until the next reminder"),
             ("status", "Show today's water intake"),
-            ("add", "Add a glass or custom amount of water"),
+            ("add", "Add a glass or custom amount in ml/oz"),
+            ("set_glass", "Set your default glass size"),
+            ("records", "Show today's editable entries"),
+            ("edit_record", "Edit one of today's entries"),
+            ("day", "Show intake for a specific date"),
+            ("set_day", "Set total intake for a past date"),
             ("week", "Show water intake over the last 7 days"),
             ("month", "Show water intake over the last 30 days"),
             ("set_timezone", "Set your timezone, e.g. /set_timezone Europe/Madrid"),
@@ -1515,6 +1840,10 @@ def main() -> None:
                     data["timezone"] = DEFAULT_TIMEZONE_NAME
                     modified = True
                     logging.info(f"[post_init] Added missing 'timezone' for chat {chat_id}")
+                if "glass_size_ml" not in data:
+                    data["glass_size_ml"] = GLASS_SIZE_ML
+                    modified = True
+                    logging.info(f"[post_init] Added missing 'glass_size_ml' for chat {chat_id}")
                 # Save the file if new fields were added
                 if modified:
                     save_chat_data(chat_id, data)
@@ -1539,11 +1868,17 @@ def main() -> None:
     )
     # Register handlers
     application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("help", help_command))
     application.add_handler(CommandHandler("enable", enable))
     application.add_handler(CommandHandler("disable", disable))
     application.add_handler(CommandHandler("next", next_reminder))
     application.add_handler(CommandHandler("status", status))
     application.add_handler(CommandHandler("add", add))
+    application.add_handler(CommandHandler("set_glass", set_glass))
+    application.add_handler(CommandHandler("records", records))
+    application.add_handler(CommandHandler("edit_record", edit_record))
+    application.add_handler(CommandHandler("day", day_total))
+    application.add_handler(CommandHandler("set_day", set_day_total))
     application.add_handler(CommandHandler("week", week))
     application.add_handler(CommandHandler("month", month))
     application.add_handler(CommandHandler("set_timezone", set_timezone))
@@ -1556,8 +1891,8 @@ def main() -> None:
     application.add_handler(CallbackQueryHandler(button))
     # Document upload handler.  Triggered on any document message
     application.add_handler(MessageHandler(filters.Document.ALL, handle_file_upload))
-    # Numeric messages handler.  Triggered on messages containing only digits
-    application.add_handler(MessageHandler(filters.Regex(r'^\d+$') & ~filters.COMMAND, handle_numeric_message))
+    # Free-form water entry handler.  Accepts messages like "1", "320ml" or "6oz".
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_water_message))
     # Start polling
     application.run_polling()
 
