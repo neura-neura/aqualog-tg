@@ -42,6 +42,8 @@ Replace the ``TOKEN`` constant with your own bot token from BotFather
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import logging
 import os
@@ -438,6 +440,120 @@ def save_chat_data(chat_id: int, data: Dict[str, Any]) -> None:
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp_path, path)
+    _register_bot_file_state(chat_id, data)
+
+
+
+###############################################################################
+# External change watcher (e.g. Muse space sync)
+###############################################################################
+
+# Chat whose data file is watched for changes made outside this bot.
+# Kevin also registers water from his Muse space, which syncs by writing
+# directly into this same JSON file; this watcher lets the bot confirm
+# those external registrations over Telegram as well.
+EXTERNAL_WATCH_CHAT_ID: int = 1229237903
+
+# How often (in seconds) the watcher polls the data file for changes.
+EXTERNAL_WATCH_INTERVAL_SECONDS: int = 20
+
+# Last file state the bot itself wrote (or adopted as known).  Comparing the
+# on-disk file against this lets the watcher tell external edits apart from
+# the bot's own writes, so the bot never notifies about its own records.
+_BOT_FILE_HASHES: Dict[int, str] = {}
+_BOT_FILE_DATA: Dict[int, Dict[str, Any]] = {}
+
+
+def _register_bot_file_state(chat_id: int, data: Dict[str, Any]) -> None:
+    """Remember the file state the bot itself just wrote for ``chat_id``."""
+    try:
+        with open(data_file_path(chat_id), "rb") as f:
+            _BOT_FILE_HASHES[chat_id] = hashlib.sha256(f.read()).hexdigest()
+    except Exception:
+        _BOT_FILE_HASHES.pop(chat_id, None)
+    _BOT_FILE_DATA[chat_id] = copy.deepcopy(data)
+
+
+async def external_sync_watch(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Notify Kevin when his data file changes from outside the bot.
+
+    Polls the watched chat's JSON file.  If the file changed in a way the
+    bot did not write itself and today's total increased, Kevin receives
+    the same confirmation message the bot sends for a normal registration
+    (the /add format), with the externally added amount and the new total.
+    Edits or deletions without an increase are adopted silently.
+    """
+    chat_id = EXTERNAL_WATCH_CHAT_ID
+    path = data_file_path(chat_id)
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except Exception:
+        return
+    file_hash = hashlib.sha256(raw).hexdigest()
+    if _BOT_FILE_HASHES.get(chat_id) == file_hash:
+        return  # Unchanged, or the bot's own write.
+    try:
+        new_data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        # The file may be mid-write; retry on the next cycle.
+        return
+    old_data = _BOT_FILE_DATA.get(chat_id)
+    # Adopt the new state as known before notifying, so a failed send does
+    # not repeat the notification on every cycle.
+    _BOT_FILE_HASHES[chat_id] = file_hash
+    _BOT_FILE_DATA[chat_id] = copy.deepcopy(new_data)
+    if old_data is None:
+        return  # First sight of the file: baseline only, nothing to report.
+    tz = get_chat_timezone(new_data)
+    today_str = datetime.now(tz).date().isoformat()
+    old_total = int((old_data.get("dates", {}).get(today_str) or {}).get("total_ml", 0) or 0)
+    new_total = int((new_data.get("dates", {}).get(today_str) or {}).get("total_ml", 0) or 0)
+    added_ml = new_total - old_total
+    if added_ml <= 0:
+        return  # Edit/removal without an increase: no notification.
+    lang = get_chat_language(new_data)
+    glass_size_ml = get_glass_size_ml(new_data)
+    message_lines: List[str] = []
+    message_lines.append(
+        translate(
+            lang,
+            "add_added",
+            ml=added_ml,
+            amount=format_amount(added_ml, lang),
+            unit_ml=translate(lang, "unit_ml"),
+        )
+    )
+    message_lines.append(
+        translate(
+            lang,
+            "add_total",
+            total_ml=new_total,
+            total_amount=format_amount(new_total, lang),
+            unit_ml=translate(lang, "unit_ml"),
+            glasses=format_glass_count(new_total, glass_size_ml),
+            total_glasses=get_goal_glasses(new_data),
+            unit_glass_plural=translate(lang, "unit_glass_plural"),
+        )
+    )
+    if new_total >= DAILY_GOAL_ML:
+        message_lines.append(
+            translate(
+                lang,
+                "status_goal_reached",
+                goal_litres=f"{DAILY_GOAL_ML/1000:.1f}",
+                goal_amount=format_amount(DAILY_GOAL_ML, lang),
+                unit_litre=translate(lang, "unit_litre"),
+            )
+        )
+    try:
+        await context.bot.send_message(chat_id=chat_id, text="\n".join(message_lines))
+        logging.info(
+            f"[external_sync_watch] Notified chat {chat_id} of external "
+            f"+{added_ml} ml (total {new_total} ml)"
+        )
+    except Exception as exc:
+        logging.warning(f"[external_sync_watch] Failed to notify chat {chat_id}: {exc}")
 
 
 def get_chat_timezone(data: Dict[str, Any]) -> ZoneInfo:
@@ -1858,6 +1974,19 @@ def main() -> None:
                     logging.info(f"[post_init] Scheduled reminders on startup for chat {chat_id}")
         except Exception as exc:
             logging.warning(f"Failed to restore scheduled reminders on startup: {exc}")
+        # Watch Kevin's data file for external changes (Muse space sync)
+        # and confirm them over Telegram like in-bot registrations.
+        try:
+            if application.job_queue is not None:
+                application.job_queue.run_repeating(
+                    external_sync_watch,
+                    interval=EXTERNAL_WATCH_INTERVAL_SECONDS,
+                    first=EXTERNAL_WATCH_INTERVAL_SECONDS,
+                    name="external_sync_watch",
+                )
+                logging.info("[post_init] External sync watcher started")
+        except Exception as exc:
+            logging.warning(f"Failed to start external sync watcher: {exc}")
 
     application = (
         Application.builder()
